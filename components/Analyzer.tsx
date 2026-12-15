@@ -2,6 +2,18 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { analyzeCropHealth } from '../aiService';
 import { CropRecord, CropStatus, YieldAnalysis, StressSensitivity } from '../types';
+import {
+  SupportedLang,
+  LANG_LABELS,
+  UI_TRANSLATIONS,
+  speakText,
+  stopSpeaking,
+  fetchLocalWeatherRisk,
+  exportDiagnosisPdf,
+  WeatherRisk,
+  getTreatmentPlan,
+  calculateSprayMix,
+} from '../utils/enhancements';
 
 interface AnalyzerProps {
   onResult: (record: CropRecord) => void;
@@ -38,6 +50,19 @@ const Analyzer: React.FC<AnalyzerProps> = ({ onResult, isOnline, sensitivity, st
   const [showResult, setShowResult] = useState<CropRecord | null>(null);
   const [scanProgress, setScanProgress] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [lang, setLang] = useState<SupportedLang>('en');
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [plotTag, setPlotTag] = useState('');
+  const [weatherRisk, setWeatherRisk] = useState<WeatherRisk | null>(null);
+  const [treatmentMode, setTreatmentMode] = useState<'organic' | 'chemical'>('organic');
+  const [acres, setAcres] = useState<number>(1);
+  const [tankLiters, setTankLiters] = useState<number>(15);
+  const [showCameraGuide, setShowCameraGuide] = useState<boolean>(false);
+  const t = UI_TRANSLATIONS[lang];
+
+  useEffect(() => {
+    fetchLocalWeatherRisk().then(setWeatherRisk);
+  }, []);
 
   useEffect(() => {
     let interval: any;
@@ -134,17 +159,54 @@ const Analyzer: React.FC<AnalyzerProps> = ({ onResult, isOnline, sensitivity, st
 
               <div className="lg:col-span-7 space-y-8">
                 <section>
-                  <div className="flex justify-between items-center mb-4">
+                  <div className="flex justify-between items-center mb-4 flex-wrap gap-2">
                     <h3 className="text-sm font-bold text-gray-400 uppercase tracking-widest">Pathology Findings</h3>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={lang}
+                        onChange={(e) => setLang(e.target.value as SupportedLang)}
+                        className="text-xs font-bold border border-emerald-200 rounded-lg px-2 py-1 bg-white text-emerald-800"
+                      >
+                        {(Object.keys(LANG_LABELS) as SupportedLang[]).map((k) => (
+                          <option key={k} value={k}>{LANG_LABELS[k]}</option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isSpeaking) {
+                            stopSpeaking();
+                            setIsSpeaking(false);
+                          } else {
+                            setIsSpeaking(true);
+                            const text = `${analysis.diseaseDetected}. ${analysis.diseaseDescription}. ${analysis.recommendations.join('. ')}`;
+                            speakText(text, lang, () => setIsSpeaking(false));
+                          }
+                        }}
+                        className="text-xs font-bold bg-emerald-100 hover:bg-emerald-200 text-emerald-800 px-3 py-1 rounded-lg transition-colors"
+                      >
+                        {isSpeaking ? `🔊 ${t.stopAudio}` : `🔊 ${t.readAloud}`}
+                      </button>
+                    </div>
                     {analysis.symptomlessStressDetected && (
                       <span className="bg-rose-100 text-rose-700 px-3 py-1 rounded-full text-[10px] font-black animate-pulse flex items-center gap-1">
                         <i className="fas fa-wave-square"></i> Stress Signature Detected
                       </span>
                     )}
                   </div>
+                  {(analysis as any).isUncertain && (
+                    <div className="mb-3 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                      ⚠️ {t.uncertainWarning}
+                    </div>
+                  )}
                   <div className="bg-emerald-50 p-6 rounded-2xl border border-emerald-100 relative overflow-hidden group">
                     <div className="relative z-10">
-                      <h4 className="text-xl font-bold text-emerald-900 mb-2">{analysis.diseaseDetected}</h4>
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <h4 className="text-xl font-bold text-emerald-900">{analysis.diseaseDetected}</h4>
+                        <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-white border border-emerald-200 text-emerald-800">
+                          {t.severity}: {(analysis as any).severity || (analysis.riskLevel === 'High' ? 'Severe' : analysis.riskLevel === 'Medium' ? 'Moderate' : 'None')}
+                        </span>
+                      </div>
                       <p className="text-emerald-800 text-sm leading-relaxed mb-6 italic">"{analysis.diseaseDescription}"</p>
                       <div className="flex items-center gap-6">
                         <div>
@@ -189,22 +251,115 @@ const Analyzer: React.FC<AnalyzerProps> = ({ onResult, isOnline, sensitivity, st
                 )}
 
                 <section>
-                  <h3 className="text-sm font-bold text-gray-400 uppercase tracking-widest mb-4">AgroGuard AI Intervention</h3>
-                  <div className="space-y-3">
-                    {analysis.recommendations.map((rec, i) => (
-                      <div key={i} className="flex gap-4 p-4 bg-white border border-gray-100 rounded-2xl shadow-sm hover:border-emerald-200 transition-colors">
-                        <div className="w-10 h-10 bg-emerald-100 rounded-xl flex items-center justify-center text-emerald-600 shrink-0"><i className="fas fa-tools"></i></div>
-                        <p className="text-gray-700 text-sm font-medium self-center">{rec}</p>
-                      </div>
-                    ))}
+                  <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+                    <h3 className="text-sm font-bold text-gray-400 uppercase tracking-widest">AgroGuard AI Intervention</h3>
+                    <div className="inline-flex rounded-xl bg-emerald-50 p-1 border border-emerald-200">
+                      <button
+                        type="button"
+                        onClick={() => setTreatmentMode('organic')}
+                        className={`px-3 py-1 rounded-lg text-xs font-bold transition-colors ${treatmentMode === 'organic' ? 'bg-emerald-600 text-white' : 'text-emerald-800'}`}
+                      >
+                        🌿 Organic
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTreatmentMode('chemical')}
+                        className={`px-3 py-1 rounded-lg text-xs font-bold transition-colors ${treatmentMode === 'chemical' ? 'bg-emerald-600 text-white' : 'text-emerald-800'}`}
+                      >
+                        🧪 Chemical
+                      </button>
+                    </div>
                   </div>
+                  {(() => {
+                    const plan = getTreatmentPlan(analysis.diseaseDetected);
+                    const items = treatmentMode === 'organic' ? plan.organic : plan.chemical;
+                    const dosePerL = treatmentMode === 'organic' ? 3 : 2.5;
+                    const mix = calculateSprayMix(acres, tankLiters, dosePerL);
+                    return (
+                      <div className="space-y-3">
+                        {items.map((rec, i) => (
+                          <div key={i} className="flex gap-4 p-4 bg-white border border-gray-100 rounded-2xl shadow-sm hover:border-emerald-200 transition-colors">
+                            <div className="w-10 h-10 bg-emerald-100 rounded-xl flex items-center justify-center text-emerald-600 shrink-0"><i className="fas fa-tools"></i></div>
+                            <p className="text-gray-700 text-sm font-medium self-center">{rec}</p>
+                          </div>
+                        ))}
+                        {treatmentMode === 'chemical' && plan.phiDays > 0 && (
+                          <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold">
+                            ⏳ Safe Harvest (PHI) Warning: Wait at least {plan.phiDays} days after spraying before harvesting.
+                          </div>
+                        )}
+                        {plan.phiDays > 0 && (
+                          <div className="p-4 rounded-2xl bg-emerald-50/60 border border-emerald-200 space-y-2">
+                            <p className="text-xs font-bold text-emerald-800 uppercase">🧮 Dosage & Spray Calculator</p>
+                            <div className="grid grid-cols-2 gap-3">
+                              <div>
+                                <label className="block text-[11px] font-semibold text-emerald-700 mb-1">Field Size (Acres)</label>
+                                <input type="number" min="0.1" step="0.5" value={acres} onChange={(e) => setAcres(Math.max(0.1, Number(e.target.value)))} className="w-full px-2.5 py-1.5 text-sm border border-emerald-200 rounded-lg bg-white" />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-emerald-700 mb-1">Tank Size (Liters)</label>
+                                <input type="number" min="1" step="1" value={tankLiters} onChange={(e) => setTankLiters(Math.max(1, Number(e.target.value)))} className="w-full px-2.5 py-1.5 text-sm border border-emerald-200 rounded-lg bg-white" />
+                              </div>
+                            </div>
+                            <p className="text-xs text-emerald-900 font-semibold pt-1">
+                              Mix <strong>{mix.perTankDose} {treatmentMode === 'organic' ? 'ml' : 'g'}</strong> per {tankLiters}L tank · Total: <strong>{mix.numTanks} tanks</strong> ({mix.totalWaterLiters}L water)
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </section>
 
-                <div className="flex gap-4 pt-4">
-                  <button onClick={() => onResult(showResult)} className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white py-4 rounded-2xl font-bold shadow-xl shadow-emerald-100 transition-all flex items-center justify-center gap-2">
+                {weatherRisk && (
+                  <div className="p-4 rounded-2xl bg-white border border-emerald-100 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-[11px] font-bold text-emerald-600 uppercase">{t.weatherAlert}</p>
+                      <p className="text-sm font-bold text-emerald-950">{weatherRisk.tempC}°C · {weatherRisk.humidity}% Humidity — {weatherRisk.riskLabel}</p>
+                      <p className="text-xs text-gray-600">{weatherRisk.note}</p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="p-4 rounded-2xl bg-white border border-gray-100">
+                  <label className="block text-xs font-bold text-gray-500 uppercase mb-1.5">{t.plotTag}</label>
+                  <input
+                    type="text"
+                    value={plotTag}
+                    onChange={(e) => setPlotTag(e.target.value)}
+                    placeholder={t.plotPlaceholder}
+                    className="w-full px-3 py-2 text-sm border border-emerald-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-400"
+                  />
+                </div>
+
+                <div className="flex gap-3 pt-4 flex-wrap">
+                  <button
+                    onClick={() => {
+                      const tagged = plotTag ? { ...showResult, location: plotTag } : showResult;
+                      onResult(tagged);
+                    }}
+                    className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white py-4 rounded-2xl font-bold shadow-xl shadow-emerald-100 transition-all flex items-center justify-center gap-2"
+                  >
                     <i className="fas fa-save"></i> Save & Confirm Findings
                   </button>
-                  <button onClick={() => setShowResult(null)} className="px-8 bg-gray-100 text-gray-700 py-4 rounded-2xl font-bold hover:bg-gray-200 transition-colors">Redo</button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      exportDiagnosisPdf({
+                        disease: analysis.diseaseDetected,
+                        confidence: analysis.confidenceScore,
+                        severity: (analysis as any).severity || analysis.riskLevel,
+                        plotTag,
+                        description: analysis.diseaseDescription,
+                        recommendations: analysis.recommendations,
+                        weather: weatherRisk,
+                      })
+                    }
+                    className="px-5 bg-emerald-50 border border-emerald-200 text-emerald-800 py-4 rounded-2xl font-bold hover:bg-emerald-100 transition-colors"
+                  >
+                    📄 {t.exportPdf}
+                  </button>
+                  <button onClick={() => setShowResult(null)} className="px-6 bg-gray-100 text-gray-700 py-4 rounded-2xl font-bold hover:bg-gray-200 transition-colors">Redo</button>
                 </div>
               </div>
             </div>
@@ -277,6 +432,15 @@ const Analyzer: React.FC<AnalyzerProps> = ({ onResult, isOnline, sensitivity, st
               </div>
             )}
             <input type="file" ref={fileInputRef} onChange={(e) => { const f = e.target.files?.[0]; if (f) processFile(f); }} className="hidden" accept="image/*" />
+          </div>
+          <div className="mt-3 p-3 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3">
+            <span className="text-xs text-emerald-800 font-medium">
+              📸 <strong>Leaf Framing Tip:</strong> Hold 15–20 cm away in daylight, center one leaf.
+            </span>
+            <label className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer shrink-0">
+              📷 Open Camera
+              <input type="file" accept="image/*" capture="environment" onChange={(e) => { const f = e.target.files?.[0]; if (f) processFile(f); }} className="hidden" />
+            </label>
           </div>
         </div>
       </div>

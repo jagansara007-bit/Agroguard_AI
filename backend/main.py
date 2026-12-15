@@ -22,7 +22,17 @@ app.add_middleware(
 )
 
 # --- LOAD MODELS ---
-# 1. YOLOv11 (Detection)
+# 1. Custom Trained PlantVillage Classifier (best.pt)
+CUSTOM_CLS_WEIGHTS = Path(r"C:\Users\jagan\.gemini\antigravity\scratch\agroguard_training\runs\yolo11s_cls_agroguard\weights\best.pt")
+custom_cls_model = None
+try:
+    if CUSTOM_CLS_WEIGHTS.exists():
+        custom_cls_model = YOLO(str(CUSTOM_CLS_WEIGHTS))
+        print(f"Custom PlantVillage classifier loaded from {CUSTOM_CLS_WEIGHTS}.")
+except Exception as e:
+    print(f"Error loading custom classifier: {e}")
+
+# 2. YOLOv11 (Detection)
 YOLO_WEIGHTS = "runs/detect/backend/models/yolo_plant_detection18/weights/best.pt"
 try:
     if Path(YOLO_WEIGHTS).exists():
@@ -128,15 +138,104 @@ def get_disease_details(class_idx, confidence):
 
 @app.get("/")
 def read_root():
-    return {"status": "AgroGuard Offline AI Server Running", "yolo": yolo_model is not None, "classifier": classifier is not None}
+    return {
+        "status": "AgroGuard Offline AI Server Running",
+        "yolo": yolo_model is not None,
+        "classifier": (custom_cls_model is not None) or (classifier is not None),
+        "custom_model": custom_cls_model is not None,
+    }
 
 @app.post("/analyze")
 async def analyze_crop(file: UploadFile = File(...)):
-    if not yolo_model or not classifier:
+    if not custom_cls_model and (not yolo_model or not classifier):
         return {"error": "Models not loaded"}
 
     contents = await file.read()
     image = Image.open(io.BytesIO(contents)).convert('RGB')
+
+    # --- PRIMARY PATH: Custom Trained PlantVillage Model (best.pt) ---
+    if custom_cls_model is not None:
+        cls_results = custom_cls_model.predict(image, imgsz=224, verbose=False)
+        probs = cls_results[0].probs
+        names = cls_results[0].names
+
+        top3_idx = probs.top5[:3]
+        top3_conf = probs.top5conf.tolist()[:3]
+
+        def details_from_name(raw_name: str, conf_val: float):
+            if raw_name in PLANT_CLASSES:
+                return get_disease_details(PLANT_CLASSES.index(raw_name), conf_val)
+            parts = raw_name.split("___", 1)
+            crop = parts[0].replace("_", " ").strip()
+            disease = (parts[1] if len(parts) > 1 else raw_name).replace("_", " ").strip()
+            is_healthy = "healthy" in disease.lower()
+            if is_healthy:
+                return {
+                    "disease": f"{crop} (Healthy)",
+                    "description": f"The {crop} plant appears healthy with no visible signs of infection.",
+                    "risk": "Low",
+                    "loss": 0,
+                    "recs": ["Maintain regular watering", "Monitor for pests weekly"],
+                }
+            risk = "High" if any(k in disease.lower() for k in ["blight", "virus", "rust", "curl"]) else "Medium"
+            loss = 30 if risk == "High" else 15
+            return {
+                "disease": f"{crop} - {disease}",
+                "description": f"Detected symptoms characteristic of {disease} in the {crop} specimen.",
+                "risk": risk,
+                "loss": loss,
+                "recs": ["Apply targeted fungicide/bactericide", "Remove infected foliage", "Improve air circulation"],
+            }
+
+        top_conf = float(top3_conf[0])
+        main_diagnosis = details_from_name(names[int(top3_idx[0])], top_conf)
+        alternative_diagnoses = []
+        for idx, conf in zip(top3_idx[1:], top3_conf[1:]):
+            alt_data = details_from_name(names[int(idx)], float(conf))
+            alternative_diagnoses.append({
+                "disease": alt_data["disease"],
+                "confidence": round(float(conf), 2),
+            })
+
+        # Low-confidence / non-leaf guard
+        is_uncertain = top_conf < 0.45
+        if is_uncertain:
+            main_diagnosis["description"] = (
+                "Low confidence — please ensure the photo clearly shows a plant leaf. "
+                + main_diagnosis["description"]
+            )
+
+        # Severity estimation
+        if "healthy" in main_diagnosis["disease"].lower():
+            severity = "None"
+        elif main_diagnosis["risk"] == "High" and top_conf >= 0.75:
+            severity = "Severe"
+        elif main_diagnosis["risk"] == "High" or top_conf >= 0.65:
+            severity = "Moderate"
+        else:
+            severity = "Mild"
+
+        return {
+            "expectedLoss": main_diagnosis["loss"],
+            "confidenceScore": round(top_conf, 2),
+            "riskLevel": main_diagnosis["risk"],
+            "severity": severity,
+            "isUncertain": is_uncertain,
+            "recommendations": main_diagnosis["recs"],
+            "diseaseDetected": main_diagnosis["disease"],
+            "diseaseDescription": main_diagnosis["description"],
+            "similarityScore": round(top_conf, 2),
+            "symptomlessStressDetected": "healthy" not in main_diagnosis["disease"].lower() and main_diagnosis["loss"] < 10,
+            "stressProbability": main_diagnosis["loss"] * 2,
+            "treatmentUrgency": "Immediate" if main_diagnosis["risk"] == "High" else ("Within 48h" if main_diagnosis["risk"] == "Medium" else "Monitoring"),
+            "detailedMetrics": {
+                "leafCoverage": main_diagnosis["loss"] * 1.5,
+                "spreadVelocity": "Aggressive" if main_diagnosis["risk"] == "High" else "Moderate",
+                "climateRiskFactor": 0.4,
+            },
+            "alternativeDiagnoses": alternative_diagnoses,
+            "leafDetections": [],
+        }
     
     # 1. YOLO Detection
     yolo_results = yolo_model(image)
